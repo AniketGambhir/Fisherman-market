@@ -68,13 +68,14 @@ app.post("/api/alerts",auth,role("admin"),async(req,res)=>{const {title,message,
 app.patch("/api/alerts/:id",auth,role("admin"),async(req,res)=>{const {title,message,severity,area,source,valid_until}=req.body;if(!title||!message||!area||!["info","advisory","warning","danger"].includes(severity))return res.status(400).json({error:"Complete alert details are required"});try{const q=await pool.query("UPDATE safety_alerts SET title=$1,message=$2,severity=$3,area=$4,source=$5,valid_until=$6 WHERE id=$7 RETURNING *",[title,message,severity,area,source||"Portal administrator",valid_until||null,req.params.id]);if(!q.rowCount)return res.status(404).json({error:"Alert not found"});res.json(q.rows[0]);}catch(e){res.status(500).json({error:"Could not update alert"});}});
 app.delete("/api/alerts/:id",auth,role("admin"),async(req,res)=>{try{const q=await pool.query("DELETE FROM safety_alerts WHERE id=$1 RETURNING id",[req.params.id]);if(!q.rowCount)return res.status(404).json({error:"Alert not found"});res.json({ok:true});}catch(e){res.status(500).json({error:"Could not delete alert"});}});
 
+const weatherCache = new Map();
 app.get("/api/weather",async(req,res)=>{
   let lat=Number(req.query.lat),lon=Number(req.query.lon),place=null;
   const getJson=async(url,label)=>{
     const response=await fetch(url,{signal:AbortSignal.timeout(18000),headers:{"Accept":"application/json"}});
     const raw=await response.text();let data={};
     try{data=raw?JSON.parse(raw):{};}catch{throw new Error(label+" returned an unreadable response (HTTP "+response.status+")");}
-    if(!response.ok||data.error)throw new Error(label+" failed (HTTP "+response.status+"): "+(data.reason||data.message||response.statusText||"upstream error"));
+    if(!response.ok||data.error)throw new Error(label+" failed (HTTP "+response.status+"): "+(data.error?.message||data.reason||data.message||response.statusText||"upstream error"));
     return data;
   };
   try{
@@ -92,16 +93,63 @@ app.get("/api/weather",async(req,res)=>{
       place={name:coastal.name,admin1:coastal.admin1||"",country:coastal.country||"India",latitude:lat,longitude:lon};
     }
     if(!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return res.status(400).json({error:"Enter a valid Indian coastal location or coordinates."});
+    const cacheKey=lat.toFixed(3)+","+lon.toFixed(3);
+    const cached=weatherCache.get(cacheKey);
+    if(cached&&Date.now()-cached.savedAt<10*60*1000)return res.json({...cached.data,cached:true});
     const mu=new URL("https://marine-api.open-meteo.com/v1/marine");
     mu.search=new URLSearchParams({latitude:String(lat),longitude:String(lon),current:"wave_height,wave_direction,wave_period,sea_surface_temperature,ocean_current_velocity,ocean_current_direction",hourly:"wave_height,wave_period,swell_wave_height,wind_wave_height",forecast_days:"3",timezone:"auto",cell_selection:"sea"}).toString();
     const wu=new URL("https://api.open-meteo.com/v1/forecast");
     wu.search=new URLSearchParams({latitude:String(lat),longitude:String(lon),current:"temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation,weather_code,pressure_msl",hourly:"wind_speed_10m,wind_gusts_10m,precipitation_probability,visibility",forecast_days:"3",timezone:"auto",wind_speed_unit:"kmh"}).toString();
     const [mr,wr]=await Promise.allSettled([getJson(mu,"Marine forecast"),getJson(wu,"Weather forecast")]);
-    const marine=mr.status==="fulfilled"?mr.value:null,weather=wr.status==="fulfilled"?wr.value:null;
-    if(!marine&&!weather){const reason=[mr.reason?.message,wr.reason?.message].filter(Boolean).join("; ");console.error("Weather API upstream failures:",reason);return res.status(502).json({error:"Live sea and weather providers could not be reached. Please retry shortly.",detail:reason});}
-    if(mr.status==="rejected")console.error("Marine API failed:",mr.reason?.message);
-    if(wr.status==="rejected")console.error("Weather API failed:",wr.reason?.message);
-    res.json({place,coordinates:{latitude:lat,longitude:lon},marine,weather,availability:{marine:!!marine,weather:!!weather},errors:{marine:marine?null:mr.reason?.message||"Marine data unavailable",weather:weather?null:wr.reason?.message||"Weather data unavailable"},source:"Open-Meteo Geocoding, Marine & Forecast APIs",analysis:{type:"automated rule-based interpretation",note:"This is an automated interpretation of forecast data, not an AI-generated prediction or official fishing clearance."},note:"Forecast information is not an official fishing clearance. Follow IMD, INCOIS, local port and Coast Guard advisories."});
+    let marine=mr.status==="fulfilled"?mr.value:null;
+    let weather=wr.status==="fulfilled"?wr.value:null;
+    let marineSource=marine?"Open-Meteo":null,weatherSource=weather?"Open-Meteo":null;
+    const fallbackKey=process.env.WEATHERAPI_KEY;
+    if((!marine||!weather)&&fallbackKey){
+      const q=lat+","+lon;
+      const params=new URLSearchParams({key:fallbackKey,q,days:"3"});
+      const fallbackTasks=[];
+      if(!weather){
+        const url=new URL("https://api.weatherapi.com/v1/forecast.json");url.search=params.toString();
+        fallbackTasks.push(getJson(url,"WeatherAPI forecast").then(data=>{
+          const hours=(data.forecast?.forecastday||[]).flatMap(day=>day.hour||[]);
+          const current=data.current||hours[0]||{};
+          return {
+            current:{time:current.last_updated||current.time||null,temperature_2m:current.temp_c??null,relative_humidity_2m:current.humidity??null,wind_speed_10m:current.wind_kph??null,wind_direction_10m:current.wind_degree??null,wind_gusts_10m:current.gust_kph??null,precipitation:current.precip_mm??null,pressure_msl:current.pressure_mb??null,visibility:current.vis_km==null?null:current.vis_km*1000},
+            hourly:{time:hours.map(h=>h.time),wind_speed_10m:hours.map(h=>h.wind_kph),wind_gusts_10m:hours.map(h=>h.gust_kph),precipitation_probability:hours.map(h=>h.chance_of_rain),visibility:hours.map(h=>h.vis_km==null?null:h.vis_km*1000)}
+          };
+        }).then(data=>({kind:"weather",data})).catch(error=>({kind:"weather",error})));
+      }
+      if(!marine){
+        const url=new URL("https://api.weatherapi.com/v1/marine.json");url.search=new URLSearchParams({key:fallbackKey,q,days:"3"}).toString();
+        fallbackTasks.push(getJson(url,"WeatherAPI marine").then(data=>{
+          const days=data.forecast?.forecastday||[];
+          const hours=days.flatMap(day=>day.hour||[]);
+          const first=hours[0]||{};
+          return {
+            current:{time:first.time||null,wave_height:first.sig_ht_mt??null,wave_direction:first.swell_dir??null,wave_period:first.swell_period_secs??null,sea_surface_temperature:first.water_temp_c??null,ocean_current_velocity:null,ocean_current_direction:null},
+            hourly:{time:hours.map(h=>h.time),wave_height:hours.map(h=>h.sig_ht_mt),wave_period:hours.map(h=>h.swell_period_secs),swell_wave_height:hours.map(h=>h.swell_ht_mt),wind_wave_height:hours.map(h=>h.wind_wave_height??null)}
+          };
+        }).then(data=>({kind:"marine",data})).catch(error=>({kind:"marine",error})));
+      }
+      const fallbackResults=await Promise.all(fallbackTasks);
+      for(const result of fallbackResults){
+        if(result.error){console.error("WeatherAPI "+result.kind+" fallback failed:",result.error.message);continue;}
+        if(result.kind==="weather"){weather=result.data;weatherSource="WeatherAPI.com";}
+        if(result.kind==="marine"){marine=result.data;marineSource="WeatherAPI.com";}
+      }
+    }
+    if(!marine&&!weather){
+      const reason=[mr.status==="rejected"?mr.reason?.message:null,wr.status==="rejected"?wr.reason?.message:null].filter(Boolean).join("; ");
+      console.error("Weather API providers failed:",reason||"No provider returned data");
+      return res.status(502).json({error:"Live sea and weather providers could not return data. Please retry later.",detail:reason||"Check provider quota and configuration."});
+    }
+    if(!marine)console.error("Marine data unavailable:",mr.status==="rejected"?mr.reason?.message:"Open-Meteo returned no data");
+    if(!weather)console.error("Weather data unavailable:",wr.status==="rejected"?wr.reason?.message:"Open-Meteo returned no data");
+    const data={place,coordinates:{latitude:lat,longitude:lon},marine,weather,availability:{marine:!!marine,weather:!!weather},errors:{marine:marine?null:"Marine forecast unavailable from configured providers",weather:weather?null:"Weather forecast unavailable from configured providers"},source:[marineSource,weatherSource].filter(Boolean).join(" + "),providers:{marine:marineSource,weather:weatherSource},analysis:{type:"automated rule-based interpretation",note:"This is an automated interpretation of forecast data, not an AI-generated prediction or official fishing clearance."},note:"Forecast information is not an official fishing clearance. Follow IMD, INCOIS, local port and Coast Guard advisories."};
+    weatherCache.set(cacheKey,{savedAt:Date.now(),data});
+    if(weatherCache.size>200){const oldest=weatherCache.keys().next().value;weatherCache.delete(oldest);}
+    res.json(data);
   }catch(e){console.error("Weather lookup failed:",e.stack||e.message||e);res.status(502).json({error:"Could not load live data for this location. Check the spelling or try a nearby coastal town.",detail:e.message});}
 });
 app.get("/api/admin/summary",auth,role("admin"),async(req,res)=>{try{const q=await pool.query("SELECT (SELECT COUNT(*) FROM users WHERE role='fisher')::int fishers,(SELECT COUNT(*) FROM users WHERE role='buyer')::int buyers,(SELECT COUNT(*) FROM catch_listings)::int listings,(SELECT COUNT(*) FROM buyer_requests)::int requests,(SELECT COUNT(*) FROM safety_alerts WHERE valid_until IS NULL OR valid_until>NOW())::int active_alerts");res.json(q.rows[0]);}catch(e){res.status(500).json({error:"Could not load admin summary"});}});
