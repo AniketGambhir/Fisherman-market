@@ -1,0 +1,57 @@
+name: Portal checks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check JavaScript syntax
+        run: |
+          node --check server.js
+          node --check public/app.js
+
+  live-smoke-test:
+    needs: syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Wait for Render deployment and verify database
+        env:
+          BASE_URL: https://fisherman-market.onrender.com
+        run: |
+          for attempt in $(seq 1 24); do
+            if curl --fail --silent --show-error "$BASE_URL/api/health" -o health.json; then
+              break
+            fi
+            if [ "$attempt" -eq 24 ]; then
+              echo "Render health endpoint did not become ready."
+              exit 1
+            fi
+            sleep 10
+          done
+          node -e "const d=require('./health.json'); if(!d.ok || d.database!=='connected') { console.error(d); process.exit(1); } console.log('Database health check passed.');"
+      - name: Verify public data APIs
+        env:
+          BASE_URL: https://fisherman-market.onrender.com
+        run: |
+          for endpoint in prices listings alerts; do
+            curl --fail --silent --show-error "$BASE_URL/api/$endpoint" -o "$endpoint.json"
+            ENDPOINT="$endpoint" node -e "const fs=require('fs'); const d=JSON.parse(fs.readFileSync(process.env.ENDPOINT+'.json','utf8')); if(!Array.isArray(d)) { console.error(process.env.ENDPOINT+' did not return an array'); process.exit(1); } console.log(process.env.ENDPOINT+': '+d.length+' records');"
+          done
+      - name: Verify live sea and weather providers
+        env:
+          BASE_URL: https://fisherman-market.onrender.com
+        run: |
+          curl --fail --silent --show-error --max-time 60 "$BASE_URL/api/weather?location=Ratnagiri%2C%20Maharashtra" -o weather.json
+          node -e "const d=require('./weather.json'); if(!d.availability?.marine || !d.availability?.weather) { console.error('Incomplete marine/weather response:', d.availability, d.errors); process.exit(1); } console.log('Live marine and weather data passed. Providers:', d.source);"
